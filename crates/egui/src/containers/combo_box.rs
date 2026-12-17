@@ -8,7 +8,6 @@ use crate::{
     Sense, SizedAtomKind, SizedContainerAtom, TextStyle, TextWrapMode, Ui, Vec2, WidgetAtom,
     WidgetInfo,
     class::{ClassName, Classes, HasClasses},
-    epaint,
     style::{StyleModifier, WidgetVisuals},
     vec2,
     widget_style::ButtonStyle,

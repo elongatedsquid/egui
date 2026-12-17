@@ -76,6 +76,11 @@ fn frame(
             egui::epaint::Primitive::Callback(_) => {
                 return Err("unexpected renderer callback".into());
             }
+            egui::epaint::Primitive::Clear(rect) => {
+                for v in [rect.min.x, rect.min.y, rect.max.x, rect.max.y] {
+                    feed(&v.to_bits().to_le_bytes());
+                }
+            }
         }
     }
     output.textures_delta.clear();

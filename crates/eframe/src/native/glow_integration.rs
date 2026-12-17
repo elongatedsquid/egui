@@ -38,6 +38,7 @@ use super::{
     epi_integration, event_loop_context,
     winit_integration::{
         AccessKitActivation, EventResult, PassMode, UserEvent, WinitApp, create_egui_context,
+        shows_views_below,
     },
 };
 use crate::epaint::textures::TexturesDelta;
@@ -81,6 +82,8 @@ struct GlowWinitRunning<'app> {
 
     // NOTE: one painter shared by all viewports.
     painter: Rc<RefCell<egui_glow::Painter>>,
+    /// Set once we warned that a view below egui's surface can't show through it.
+    warned_about_opaque_surface: bool,
 }
 
 /// This struct will contain both persistent and temporary glutin state.
@@ -605,6 +608,7 @@ impl<'app> GlowWinitApp<'app> {
                     .as_ref()
                     .ok_or(raw_window_handle::HandleError::NotSupported)
                     .and_then(|window| window.window_handle().map(|h| h.as_raw())),
+                embedded_views: integration.frame.embedded_views().clone(),
             };
             profiling::scope!("app_creator");
             app_creator(&cc).map_err(crate::Error::AppCreation)?
@@ -639,6 +643,7 @@ impl<'app> GlowWinitApp<'app> {
             app,
             glutin,
             painter,
+            warned_about_opaque_surface: false,
         }))
     }
 }
@@ -1172,6 +1177,7 @@ impl GlowWinitRunning<'_> {
             app,
             glutin,
             painter,
+            warned_about_opaque_surface,
             ..
         } = self;
 
@@ -1204,6 +1210,17 @@ impl GlowWinitRunning<'_> {
         let Some(viewport) = viewports.get_mut(&viewport_id) else {
             return Ok(EventResult::Wait);
         };
+
+        // Unlike with wgpu, the GL surface can't be made transparent after it was created.
+        if !*warned_about_opaque_surface
+            && viewport.builder.transparent != Some(true)
+            && shows_views_below(&platform_output)
+        {
+            *warned_about_opaque_surface = true;
+            log::warn!(
+                "An embedded view below egui's surface is shown, but the glow renderer can't make the surface transparent. Create the window with `ViewportBuilder::with_transparent(true)`, or use the wgpu renderer."
+            );
+        }
 
         viewport.info.events.clear(); // they should have been processed
         let window = viewport.window.clone().unwrap();

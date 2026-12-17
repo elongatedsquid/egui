@@ -378,7 +378,7 @@ impl Drop for TextAgentListeners {
     }
 }
 
-pub struct TextAgent {
+pub(crate) struct TextAgent {
     input: web_sys::HtmlInputElement,
     input_state: Rc<RefCell<InputState>>,
     session: Rc<Session>,

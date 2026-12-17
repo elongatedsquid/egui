@@ -1,5 +1,4 @@
 #![expect(clippy::missing_errors_doc)]
-#![expect(clippy::undocumented_unsafe_blocks)]
 #![expect(clippy::unwrap_used)] // TODO(emilk): avoid unwraps
 #![expect(unsafe_code)]
 
@@ -12,10 +11,29 @@ use core::num::NonZeroU32;
 use egui::{Context, ViewportId, ViewportIdMap, ViewportIdSet, mutex::Mutex};
 use std::sync::Arc;
 
+cfg_select! {
+    all(target_os = "windows", feature = "windows-present-above-child-windows") => {
+        mod topmost_visual;
+        use topmost_visual::TopmostVisual;
+    }
+    _ => {
+        /// Only exists on Windows, with the `windows-present-above-child-windows` feature.
+        type TopmostVisual = core::convert::Infallible;
+    }
+}
+
 struct SurfaceState {
     surface: wgpu::Surface<'static>,
     // The window `surface` holds on to, if it holds one (not with `set_window_unsafe`).
     window: Option<Arc<winit::window::Window>>,
+
+    /// The visual that [`Self::surface`] presents into, with
+    /// `WgpuConfiguration::present_above_child_windows`.
+    ///
+    /// Declared after [`Self::surface`], so that it is dropped after it.
+    topmost_visual: Option<TopmostVisual>,
+
+    transparent: bool,
     alpha_mode: wgpu::CompositeAlphaMode,
 
     /// The surface's default configuration, asked for once when the surface is installed:
@@ -31,6 +49,10 @@ struct SurfaceState {
     window_height: u32,
     render_scale: f32,
     resizing: bool,
+
+    /// See [`Painter::set_present_with_transaction`].
+    present_with_transaction: bool,
+
     needs_reconfigure: bool,
     needs_recreate: bool,
 }
@@ -195,6 +217,55 @@ pub async fn catch_errors<T>(
     }
 }
 
+impl SurfaceState {
+    /// Makes a Metal surface present in the current Core Animation transaction, or not.
+    ///
+    /// Does nothing for other surfaces.
+    fn update_present_with_transaction(&self) {
+        cfg_select! {
+            all(target_os = "macos", feature = "macos-window-resize-jitter-fix") => {
+                // Resizing is a bit tricky on macOS.
+                // It requires enabling ["present_with_transaction"](https://developer.apple.com/documentation/quartzcore/cametallayer/presentswithtransaction)
+                // flag to avoid jittering during the resize. Even though resize jittering on macOS
+                // is common across rendering backends, the solution for wgpu/metal is known.
+                //
+                // See https://github.com/emilk/egui/issues/903
+                // SAFETY: `as_hal::<Metal>()` returns `None` unless this surface is backed by
+                // wgpu's Metal backend.
+                if let Some(hal_surface) = unsafe { self.surface.as_hal::<wgpu::hal::api::Metal>() }
+                {
+                    hal_surface
+                        .render_layer()
+                        .lock()
+                        .setPresentsWithTransaction(self.resizing || self.present_with_transaction);
+                }
+            }
+            _ => {
+                _ = self;
+            }
+        }
+    }
+
+    /// Shows the swap chain of a surface that presents above the child windows, once
+    /// configuring the surface has created it.
+    ///
+    /// Does nothing for other surfaces.
+    fn commit_topmost_visual(&self) {
+        cfg_select! {
+            all(target_os = "windows", feature = "windows-present-above-child-windows") => {
+                if let Some(topmost_visual) = &self.topmost_visual
+                    && let Err(err) = topmost_visual.commit()
+                {
+                    log::error!("Failed to show egui above the child windows of its window: {err}");
+                }
+            }
+            _ => {
+                _ = self;
+            }
+        }
+    }
+}
+
 /// Everything you need to paint egui with [`wgpu`] on [`winit`].
 ///
 /// Alternatively you can use [`crate::Renderer`] directly.
@@ -234,6 +305,14 @@ pub struct Painter {
     /// ([`Self::set_viewport_transparent`]).
     transparent: ViewportIdMap<bool>,
 }
+
+// Compile-time check that `Painter` is `Send + Sync`.
+// The Windows-only `TopmostVisual` can easily break this, so check it on Windows too.
+#[cfg(not(target_arch = "wasm32"))]
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Painter>();
+};
 
 impl Painter {
     /// Manages [`wgpu`] state, including surface state, required to render egui.
@@ -378,6 +457,98 @@ impl Painter {
         }
     }
 
+    /// Makes the surface of `viewport_id` keep its alpha, or makes it opaque again.
+    ///
+    /// A surface that keeps its alpha shows what is behind it where egui paints nothing or
+    /// clears it. That is the window's background, or a view below egui's surface,
+    /// e.g. an [`egui::EmbeddedView`] with [`egui::EmbeddedViewPlacement::Below`].
+    ///
+    /// Each surface starts out with the `support_transparent_backbuffer` passed to [`Self::new`].
+    /// A surface that presents above the child windows always keeps its alpha, see
+    /// `WgpuConfiguration::present_above_child_windows`.
+    /// Call this after [`Self::set_window`] for the viewport, since it does nothing for a
+    /// viewport that has no surface yet.
+    ///
+    /// The surface is reconfigured before the next paint.
+    ///
+    /// This is cheap to call every frame.
+    pub fn set_transparent(&mut self, viewport_id: ViewportId, transparent: bool) {
+        let Some(render_state) = &self.render_state else {
+            return;
+        };
+        let Some(surface) = self.surfaces.get_mut(&viewport_id) else {
+            return;
+        };
+        // The child windows only show through a surface with alpha.
+        // DX12 can't change the alpha mode later anyway.
+        let transparent = transparent || surface.topmost_visual.is_some();
+        if surface.transparent == transparent {
+            return;
+        }
+
+        surface.transparent = transparent;
+        surface.alpha_mode = Self::surface_alpha_mode(&surface.surface, render_state, transparent);
+        surface.needs_reconfigure = true;
+    }
+
+    /// Presents the frames of `viewport_id` together with the changes to the native views of
+    /// its window, or stops doing so.
+    ///
+    /// Use this when a native view must move in step with what egui paints, e.g. an
+    /// [`egui::EmbeddedView`]. Otherwise the frame can appear after the view has moved.
+    ///
+    /// On macOS with Metal, this sets
+    /// [`presentsWithTransaction`](https://developer.apple.com/documentation/quartzcore/cametallayer/presentswithtransaction),
+    /// and requires the `macos-window-resize-jitter-fix` feature. It adds a frame of latency.
+    /// It does nothing on other platforms.
+    ///
+    /// Call this after [`Self::set_window`] for the viewport, since it does nothing for a
+    /// viewport that has no surface yet.
+    ///
+    /// The surface is reconfigured before the next paint.
+    ///
+    /// This is cheap to call every frame.
+    pub fn set_present_with_transaction(
+        &mut self,
+        viewport_id: ViewportId,
+        present_with_transaction: bool,
+    ) {
+        let Some(surface) = self.surfaces.get_mut(&viewport_id) else {
+            return;
+        };
+        if surface.present_with_transaction == present_with_transaction {
+            return;
+        }
+
+        surface.present_with_transaction = present_with_transaction;
+        surface.update_present_with_transaction();
+        surface.needs_reconfigure = true;
+    }
+
+    /// The alpha mode for `surface`. If `transparent`, it is one that keeps the alpha, if the
+    /// surface supports one.
+    fn surface_alpha_mode(
+        surface: &wgpu::Surface<'static>,
+        render_state: &RenderState,
+        transparent: bool,
+    ) -> wgpu::CompositeAlphaMode {
+        if !transparent {
+            return wgpu::CompositeAlphaMode::Auto;
+        }
+        let supported_alpha_modes = surface.get_capabilities(&render_state.adapter).alpha_modes;
+        // Prefer pre multiplied over post multiplied!
+        if supported_alpha_modes.contains(&wgpu::CompositeAlphaMode::PreMultiplied) {
+            wgpu::CompositeAlphaMode::PreMultiplied
+        } else if supported_alpha_modes.contains(&wgpu::CompositeAlphaMode::PostMultiplied) {
+            wgpu::CompositeAlphaMode::PostMultiplied
+        } else {
+            log::warn!(
+                "A transparent surface was requested, but the active wgpu surface does not support a `CompositeAlphaMode` with transparency."
+            );
+            wgpu::CompositeAlphaMode::Auto
+        }
+    }
+
     fn configure_surface(
         surface_state: &SurfaceState,
         render_state: &RenderState,
@@ -390,14 +561,16 @@ impl Painter {
             desired_maximum_frame_latency,
         } = *config;
 
-        // Transaction presentation can hold a drawable during AppKit live resize. Keep the
-        // configured low-latency path normally, but use three Metal drawables while resizing.
+        // Transaction presentation can hold a drawable until the transaction commits. Keep the
+        // configured low-latency path normally, but use three Metal drawables while presenting
+        // with a transaction. Otherwise the frame rate drops to a fraction.
         #[cfg(all(target_os = "macos", feature = "macos-window-resize-jitter-fix"))]
-        let desired_maximum_frame_latency = if surface_state.resizing {
-            Some(desired_maximum_frame_latency.unwrap_or(2).max(2))
-        } else {
-            desired_maximum_frame_latency
-        };
+        let desired_maximum_frame_latency =
+            if surface_state.resizing || surface_state.present_with_transaction {
+                Some(desired_maximum_frame_latency.unwrap_or(2).max(2))
+            } else {
+                desired_maximum_frame_latency
+            };
 
         let width = surface_state.width;
         let height = surface_state.height;
@@ -420,6 +593,7 @@ impl Painter {
         surface_state
             .surface
             .configure(&render_state.device, &surf_config);
+        surface_state.commit_topmost_visual();
     }
 
     /// Drop the existing [`wgpu::Surface`] for `viewport_id` and create a fresh one for the
@@ -441,18 +615,85 @@ impl Painter {
         let Some(old_state) = self.surfaces.remove(&viewport_id) else {
             return Ok(());
         };
+        let SurfaceState {
+            window_width,
+            window_height,
+            resizing,
+            transparent,
+            present_with_transaction,
+            ..
+        } = old_state;
+        // Drop the old surface before creating the new one, because some backends allow only
+        // one surface per window. For example, DirectComposition allows only one target per
+        // window.
+        drop(old_state);
 
-        let surface = self.instance.create_surface(Arc::clone(window))?;
+        let (surface, topmost_visual) = self.create_surface(Arc::clone(window))?;
         // The window's size; `width` and `height` may have been fitted.
         self.install_surface(
             surface,
             Some(Arc::clone(window)),
+            topmost_visual,
             viewport_id,
-            old_state.window_width,
-            old_state.window_height,
-            old_state.resizing,
+            window_width,
+            window_height,
+            resizing,
+            transparent,
         );
+        self.set_present_with_transaction(viewport_id, present_with_transaction);
         Ok(())
+    }
+
+    /// Creates the surface of `window`, and the visual it presents into if it presents above
+    /// the child windows.
+    fn create_surface(
+        &self,
+        window: Arc<winit::window::Window>,
+    ) -> Result<(wgpu::Surface<'static>, Option<TopmostVisual>), crate::WgpuError> {
+        if let Some((surface, topmost_visual)) = self.create_topmost_surface(&window) {
+            Ok((surface, Some(topmost_visual)))
+        } else {
+            Ok((self.instance.create_surface(window)?, None))
+        }
+    }
+
+    /// Creates a surface of `window` that presents above the child windows of the window, if
+    /// `WgpuConfiguration::present_above_child_windows` asks for it.
+    ///
+    /// Returns `None` if it doesn't, or if egui can't present that way. Then the caller creates
+    /// a normal surface.
+    fn create_topmost_surface(
+        &self,
+        window: &winit::window::Window,
+    ) -> Option<(wgpu::Surface<'static>, TopmostVisual)> {
+        cfg_select! {
+            all(target_os = "windows", feature = "windows-present-above-child-windows") => {
+                if !self.config.present_above_child_windows {
+                    return None;
+                }
+                // With `WgpuSetup::CreateNew`, the first surface decides the adapter, which then
+                // supports it.
+                let adapter = match (&self.render_state, &self.config.wgpu_setup) {
+                    (Some(render_state), _) => Some(&render_state.adapter),
+                    (None, crate::WgpuSetup::Existing(existing)) => Some(&existing.adapter),
+                    (None, crate::WgpuSetup::CreateNew(_)) => None,
+                };
+                match TopmostVisual::create_surface(&self.instance, adapter, window) {
+                    Ok(surface_and_visual) => Some(surface_and_visual),
+                    Err(err) => {
+                        log::warn!(
+                            "Can't present egui above the child windows of its window, so they \
+                             cover egui: {err}"
+                        );
+                        None
+                    }
+                }
+            }
+            _ => {
+                _ = (self, window);
+                None
+            }
+        }
     }
 
     /// Updates (or clears) the [`winit::window::Window`] associated with the [`Painter`]
@@ -484,11 +725,14 @@ impl Painter {
         profiling::scope!("Painter::set_window"); // profile_function gives bad names for async functions
 
         if let Some(window) = window {
-            let size = window.inner_size();
             if !self.surfaces.contains_key(&viewport_id) {
-                let surface = self.instance.create_surface(Arc::clone(&window))?;
-                self.add_surface(surface, Some(window), viewport_id, size)
-                    .await?;
+                self.add_window_surface(
+                    viewport_id,
+                    &window,
+                    Some(Arc::clone(&window)),
+                    |instance| Ok(instance.create_surface(Arc::clone(&window))?),
+                )
+                .await?;
             }
         } else {
             log::warn!("No window - clearing all surfaces");
@@ -511,13 +755,16 @@ impl Painter {
         profiling::scope!("Painter::set_window_unsafe"); // profile_function gives bad names for async functions
 
         if let Some(window) = window {
-            let size = window.inner_size();
             if !self.surfaces.contains_key(&viewport_id) {
-                let surface = unsafe {
-                    self.instance
-                        .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::from_window(&window)?)?
-                };
-                self.add_surface(surface, None, viewport_id, size).await?;
+                self.add_window_surface(viewport_id, window, None, |instance| {
+                    // SAFETY: The caller keeps `window` alive while it is set.
+                    Ok(unsafe {
+                        instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::from_window(
+                            &window,
+                        )?)?
+                    })
+                })
+                .await?;
             }
         } else {
             log::warn!("No window - clearing all surfaces");
@@ -571,7 +818,7 @@ impl Painter {
         if self.surfaces.contains_key(&viewport_id) {
             return Ok(());
         }
-        let size = window.inner_size();
+        let size = surface_size(&window);
         let surface = self.instance.create_surface(Arc::clone(&window))?;
         if let Some(render_state) = &self.render_state {
             let formats = surface.get_capabilities(&render_state.adapter).formats;
@@ -583,7 +830,46 @@ impl Painter {
                 return Err(crate::WgpuError::NoSurfaceFormatsAvailable);
             }
         }
-        self.add_surface(surface, Some(window), viewport_id, size)
+        self.add_surface(surface, Some(window), None, viewport_id, size)
+            .await
+    }
+
+    /// Creates a surface for `window` and adds it as the surface of `viewport_id`.
+    ///
+    /// It presents above the child windows if the config asks for it. If no adapter can render
+    /// to that surface, it uses `create_normal_surface` instead.
+    async fn add_window_surface(
+        &mut self,
+        viewport_id: ViewportId,
+        window: &winit::window::Window,
+        owned_window: Option<Arc<winit::window::Window>>,
+        create_normal_surface: impl FnOnce(
+            &wgpu::Instance,
+        ) -> Result<wgpu::Surface<'static>, crate::WgpuError>,
+    ) -> Result<(), crate::WgpuError> {
+        let size = surface_size(window);
+        if let Some((surface, topmost_visual)) = self.create_topmost_surface(window) {
+            // This only fails while picking the adapter, before anything is installed.
+            // So we can try again with a normal surface.
+            match self
+                .add_surface(
+                    surface,
+                    owned_window.clone(),
+                    Some(topmost_visual),
+                    viewport_id,
+                    size,
+                )
+                .await
+            {
+                Ok(()) => return Ok(()),
+                Err(err) => log::warn!(
+                    "No wgpu adapter can present egui above the child windows of its window, \
+                     so they cover egui: {err}"
+                ),
+            }
+        }
+        let surface = create_normal_surface(&self.instance)?;
+        self.add_surface(surface, owned_window, None, viewport_id, size)
             .await
     }
 
@@ -591,6 +877,7 @@ impl Painter {
         &mut self,
         surface: wgpu::Surface<'static>,
         window: Option<Arc<winit::window::Window>>,
+        topmost_visual: Option<TopmostVisual>,
         viewport_id: ViewportId,
         size: winit::dpi::PhysicalSize<u32>,
     ) -> Result<(), crate::WgpuError> {
@@ -604,13 +891,23 @@ impl Painter {
         };
         let device = render_state.device.clone();
         self.render_state = Some(render_state);
+        let transparent = self.viewport_transparent(viewport_id);
         // A surface the device can't configure is returned as an error
         // instead of wgpu's default handler panicking; for the root window at start-up, eframe
         // returns it as `Error::Wgpu` before the app is created, and the app can fall back.
         // Nothing is kept for the window. A window whose size is zero here is first configured
         // later, on resize, outside this.
         let installed = catch_errors(&device, || {
-            self.install_surface(surface, window, viewport_id, size.width, size.height, false);
+            self.install_surface(
+                surface,
+                window,
+                topmost_visual,
+                viewport_id,
+                size.width,
+                size.height,
+                false,
+                transparent,
+            );
         })
         .await;
         if let Err(error) = installed {
@@ -626,17 +923,22 @@ impl Painter {
     ///
     /// Render state must already be initialised before calling this.
     // NOTE: The same assumption is already required by `resize_and_generate_depth_texture_view_and_msaa_view`.
+    #[expect(clippy::too_many_arguments)]
     fn install_surface(
         &mut self,
         surface: wgpu::Surface<'static>,
         window: Option<Arc<winit::window::Window>>,
+        topmost_visual: Option<TopmostVisual>,
         viewport_id: ViewportId,
         width: u32,
         height: u32,
         resizing: bool,
+        transparent: bool,
     ) {
+        // The child windows below a topmost visual only show through a surface with alpha.
+        // `recreate_surface` can get a topmost visual where the old surface had none.
+        let transparent = transparent || topmost_visual.is_some();
         let alpha_mode = {
-            let transparent = self.viewport_transparent(viewport_id);
             let supported_alpha_modes = if transparent {
                 // Panic: We use the same failure mode as `resize_and_generate_depth_texture_view_and_msaa_view`
                 let render_state = self
@@ -667,6 +969,8 @@ impl Painter {
             SurfaceState {
                 surface,
                 window,
+                topmost_visual,
+                transparent,
                 width: fit_width,
                 height: fit_height,
                 window_width: width,
@@ -675,6 +979,7 @@ impl Painter {
                 alpha_mode,
                 default_config,
                 resizing,
+                present_with_transaction: false,
                 needs_reconfigure: false,
                 needs_recreate: false,
             },
@@ -817,30 +1122,11 @@ impl Painter {
 
         // Set before reconfiguring so macOS live resize uses the temporary latency bump above.
         state.resizing = resizing;
+        state.update_present_with_transaction();
 
-        // Resizing is a bit tricky on macOS.
-        // It requires enabling ["present_with_transaction"](https://developer.apple.com/documentation/quartzcore/cametallayer/presentswithtransaction)
-        // flag to avoid jittering during the resize. Even though resize jittering on macOS
-        // is common across rendering backends, the solution for wgpu/metal is known.
-        //
-        // See https://github.com/emilk/egui/issues/903
         #[cfg(all(target_os = "macos", feature = "macos-window-resize-jitter-fix"))]
-        {
-            // SAFETY: `as_hal::<Metal>()` returns `None` unless this surface is backed by wgpu's
-            // Metal backend.
-            unsafe {
-                if let (Some(render_state), Some(hal_surface)) = (
-                    self.render_state.as_ref(),
-                    state.surface.as_hal::<wgpu::hal::api::Metal>(),
-                ) {
-                    hal_surface
-                        .render_layer()
-                        .lock()
-                        .setPresentsWithTransaction(resizing);
-
-                    Self::configure_surface(state, render_state, &self.config.surface);
-                }
-            }
+        if let Some(render_state) = &self.render_state {
+            Self::configure_surface(state, render_state, &self.config.surface);
         }
     }
 
@@ -1520,8 +1806,8 @@ mod tests {
             let set = Arc::clone(&called);
             let completed = Arc::clone(&painter.completed_screenshots);
             let callback = egui::ScreenshotCallback::new(move |image| {
-                assert_eq!(image.size, [1, 1]);
-                assert_eq!(image.pixels.len(), 1);
+                assert_eq!(image.resolution(), [1, 1]);
+                assert_eq!(image.pixels().len(), 1);
                 assert!(
                     completed.lock().is_empty(),
                     "callbacks run without the queue lock"
@@ -1828,5 +2114,19 @@ mod tests {
         assert_eq!(surface_fit(100_000, 0, 8192).1, 0);
         // A zero limit is treated as one pixel.
         assert_eq!(surface_fit(10, 10, 0), (1, 1, 0.1));
+    }
+}
+
+/// The size a window's surface should have: the area egui lays out over.
+///
+/// That is [`winit::window::Window::inner_size`], except on iOS where it is
+/// [`winit::window::Window::outer_size`]: there `inner_size` is only the safe area, while
+/// `egui_winit::screen_size_in_pixels` lays egui out over the whole screen. A surface sized
+/// to the safe area would be stretched over the screen by the OS.
+pub fn surface_size(window: &winit::window::Window) -> winit::dpi::PhysicalSize<u32> {
+    if cfg!(target_os = "ios") {
+        window.outer_size()
+    } else {
+        window.inner_size()
     }
 }

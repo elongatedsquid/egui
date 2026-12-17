@@ -16,7 +16,7 @@ use emath::{
 use crate::{
     BandPoint, BandShape, CircleShape, ClippedPrimitive, ClippedShape, Color32, CornerRadiusF32,
     CubicBezierShape, EllipseShape, Mesh, PathShape, Primitive, QuadraticBezierShape, RectShape,
-    RoundedRect, Shape, Stroke, StrokeKind, TextShape, TextureId, Vertex, color::ColorMode, emath,
+    RoundedRect, Shape, Stroke, StrokeKind, TextShape, TextureId, Vertex, color::ColorMode,
     stroke::PathStroke, texture_atlas::PreparedDisc,
 };
 
@@ -1534,6 +1534,14 @@ impl Tessellator {
             return;
         }
 
+        if let &Shape::Clear(rect) = shape {
+            out_primitives.push(ClippedPrimitive {
+                clip_rect,
+                primitive: Primitive::Clear(transform * rect),
+            });
+            return;
+        }
+
         let start_new_mesh = match out_primitives.last() {
             None => true,
             Some(output_clipped_primitive) => {
@@ -1542,7 +1550,7 @@ impl Tessellator {
                         Primitive::Mesh(output_mesh) => {
                             output_mesh.texture_id != shape.texture_id()
                         }
-                        Primitive::Callback(_) => true,
+                        Primitive::Callback(_) | Primitive::Clear(_) => true,
                     }
             }
         };
@@ -1580,7 +1588,8 @@ impl Tessellator {
 
     /// Tessellate a single [`Shape`] into a [`Mesh`].
     ///
-    /// This call can panic if the shape needs multiple clips, callbacks, or textures.
+    /// This call panics if the given shape is a [`Shape::Vec`], [`Shape::Callback`],
+    /// [`Shape::Clear`], or needs multiple clips or textures.
     /// For that, use [`Self::tessellate_clipped_shape`] instead.
     /// * `shape`: the shape to tessellate.
     /// * `out`: triangles are appended to this.
@@ -1651,6 +1660,9 @@ impl Tessellator {
             }
             Shape::Callback(_) => {
                 panic!("Shape::Callback passed to Tessellator");
+            }
+            Shape::Clear(_) => {
+                panic!("Shape::Clear passed to Tessellator");
             }
         }
     }
@@ -2548,6 +2560,7 @@ impl Tessellator {
                 && match &p.primitive {
                     Primitive::Mesh(mesh) => !mesh.is_empty(),
                     Primitive::Callback(_) => true,
+                    Primitive::Clear(rect) => rect.intersects(p.clip_rect),
                 }
         });
 
@@ -2591,7 +2604,8 @@ impl Tessellator {
                 | Shape::Mesh(_)
                 | Shape::LineSegment { .. }
                 | Shape::Rect(_)
-                | Shape::Callback(_) => false,
+                | Shape::Callback(_)
+                | Shape::Clear(_) => false,
             }
         }
 

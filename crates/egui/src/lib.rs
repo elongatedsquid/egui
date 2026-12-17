@@ -400,8 +400,10 @@ mod context;
 mod data;
 pub mod debug_text;
 mod drag_and_drop;
+mod embedded_view;
 pub(crate) mod grid;
 pub mod gui_zoom;
+mod highlight_state;
 mod hit_test;
 mod id;
 mod id_salt;
@@ -416,7 +418,7 @@ mod memory;
 pub mod os;
 mod painter;
 mod pass_records;
-mod pass_state;
+pub mod pass_state;
 pub(crate) mod placer;
 pub mod plugin;
 pub mod response;
@@ -494,7 +496,9 @@ pub use self::{
         menu::{self, MenuBar},
         modal, panel, scroll_area,
     },
-    context::{Context, PointerMoveGate, RepaintCause, RequestRepaintInfo, TextCutPublisher},
+    context::{
+        Context, PointerMoveGate, RepaintCause, RequestRepaintInfo, TextCutPublisher, ViewportState,
+    },
     data::{
         Key, ScreenshotCallback,
         input::{
@@ -509,8 +513,11 @@ pub use self::{
         },
     },
     drag_and_drop::DragAndDrop,
+    embedded_view::{EmbeddedView, EmbeddedViewOutput, EmbeddedViewPlacement},
     epaint::text::TextWrapMode,
     grid::Grid,
+    highlight_state::HighlightState,
+    hit_test::WidgetHits,
     id::{Id, IdMap, IdSet},
     id_salt::{AsIdSalt, IdSalt, IdSaltMap, IdSaltSet},
     ime_context::{
@@ -518,16 +525,20 @@ pub use self::{
         ImeResetId, ImeTarget,
     },
     input_state::{InputOptions, InputState, MultiTouchInfo, PointerState, SurrenderFocusOn},
+    interaction::InteractionSnapshot,
     layers::{LayerId, Order},
     layout::Layout,
     load::SizeHint,
-    memory::{FocusCandidate, FocusDirection, Memory, Options, Theme, ThemePreference},
+    memory::{Areas, FocusCandidate, FocusDirection, Memory, Options, Theme, ThemePreference},
     painter::Painter,
     pass_records::{PassMark, PassRecords, PassRecordsDiff, RecordShift},
     plugin::Plugin,
     response::{InnerResponse, Response},
     sense::Sense,
-    style::{FontSelection, Spacing, Style, TextStyle, Visuals},
+    style::{
+        CodeVisuals, DelayedHighlight, FadeOut, FontSelection, GridStyle, Spacing, Style,
+        TableStyle, TextStyle, Visuals,
+    },
     text::{Galley, TextFormat},
     ui::Ui,
     ui_builder::{IdSource, UiBuilder},

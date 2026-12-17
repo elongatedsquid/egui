@@ -537,6 +537,11 @@ pub struct PlatformOutput {
     /// [`crate::Event::ImeResetRetired`].
     #[cfg_attr(feature = "serde", serde(default))]
     pub retired_ime_resets: Vec<crate::ImeResetId>,
+
+    /// Where the embedded views that are on screen this pass go. See [`crate::EmbeddedView`].
+    ///
+    /// The integration should hide every embedded view that is missing from this list.
+    pub embedded_views: Vec<crate::EmbeddedViewOutput>,
 }
 
 impl PlatformOutput {
@@ -571,6 +576,7 @@ impl PlatformOutput {
             num_completed_passes,
             mut request_discard_reasons,
             mut retired_ime_resets,
+            embedded_views,
         } = newer;
 
         self.commands.append(&mut commands);
@@ -631,6 +637,9 @@ impl PlatformOutput {
 
         // egui produces a complete AccessKit tree for each frame, so overwrite rather than append:
         self.accesskit_update = accesskit_update;
+
+        // Only the latest pass says where the views go.
+        self.embedded_views = embedded_views;
     }
 
     /// Take everything ephemeral (everything except `cursor_icon` and

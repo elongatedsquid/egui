@@ -1,6 +1,6 @@
 //! Where a row of text may end. See [`LineBreaker`].
 
-use super::unicode::{is_cjk, is_cjk_break_allowed};
+use super::unicode::{is_breaking_space, is_cjk, is_cjk_break_allowed};
 
 /// A place where a row of text may end: the next row starts at byte [`Self::offset`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -124,15 +124,12 @@ pub struct SimpleLineBreaker;
 
 impl LineBreaker for SimpleLineBreaker {
     fn line_breaks(&self, text: &str, _language: Option<&str>, out: &mut Vec<LineBreak>) {
-        const NON_BREAKING_SPACE: char = '\u{A0}';
         let mut chars = text.char_indices().peekable();
         while let Some((_, chr)) = chars.next() {
             let Some(&(next_offset, next)) = chars.peek() else {
                 break; // The end of the text is no break opportunity.
             };
-            let penalty = if (chr.is_whitespace() && chr != NON_BREAKING_SPACE)
-                || (is_cjk(chr) && is_cjk_break_allowed(next))
-            {
+            let penalty = if is_breaking_space(chr) || (is_cjk(chr) && is_cjk_break_allowed(next)) {
                 0
             } else if chr == '-' {
                 1
