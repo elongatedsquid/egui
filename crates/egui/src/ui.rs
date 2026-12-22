@@ -1103,20 +1103,22 @@ impl Ui {
     ) -> Response {
         self.ctx().register_accesskit_parent(id, self.unique_id);
 
-        self.ctx().create_widget(
-            WidgetRect {
-                id,
-                parent_id: self.unique_id,
-                layer_id: self.layer_id(),
-                rect,
-                interact_rect: self.clip_rect().intersect(rect),
-                sense,
-                enabled: self.enabled && options.enabled,
-                visible: self.is_visible(),
-            },
-            true,
-            options,
-        )
+        self.ctx()
+            .create_widget(
+                WidgetRect {
+                    id,
+                    parent_id: self.unique_id,
+                    layer_id: self.layer_id(),
+                    rect,
+                    interact_rect: self.clip_rect().intersect(rect),
+                    sense,
+                    enabled: self.enabled && options.enabled,
+                    visible: self.is_visible(),
+                },
+                true,
+                options,
+            )
+            .with_ui_direction(self.style().right_to_left)
     }
 
     /// Run `add_contents`, then mark every input widget it added that has no accessible name
@@ -1230,7 +1232,7 @@ impl Ui {
         if self.should_close() {
             response.set_close();
         }
-        response
+        response.with_ui_direction(self.style().right_to_left)
     }
 
     /// Update the [`WidgetRect`] created in [`Ui::new`] or [`Ui::new_child`] with the current
@@ -1265,7 +1267,7 @@ impl Ui {
         if self.should_close() {
             response.set_close();
         }
-        response
+        response.with_ui_direction(self.style().right_to_left)
     }
 
     /// Is the pointer (mouse/touch) above this rectangle in this [`Ui`]?
